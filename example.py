@@ -4,9 +4,10 @@ from transformers import AutoTokenizer
 
 
 def main():
-    path = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
+    path = os.path.expanduser(os.environ.get("MODEL", "~/models/Qwen3-8B"))
+    tp = int(os.environ.get("TP", "1"))
     tokenizer = AutoTokenizer.from_pretrained(path)
-    llm = LLM(path, enforce_eager=True, tensor_parallel_size=1)
+    llm = LLM(path, enforce_eager=True, tensor_parallel_size=tp)
 
     sampling_params = SamplingParams(temperature=0.6, max_tokens=256)
     prompts = [
