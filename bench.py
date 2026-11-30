@@ -21,12 +21,17 @@ def main():
     # prompt_token_ids = [dict(prompt_token_ids=p) for p in prompt_token_ids]
 
     llm.generate(["Benchmark: "], SamplingParams())
+    llm.scheduler.reset_stats()
     t = time.time()
     llm.generate(prompt_token_ids, sampling_params, use_tqdm=False)
     t = (time.time() - t)
     total_tokens = sum(sp.max_tokens for sp in sampling_params)
     throughput = total_tokens / t
     print(f"Total: {total_tokens}tok, Time: {t:.2f}s, Throughput: {throughput:.2f}tok/s")
+    s = llm.scheduler.stats
+    avg = s["decode_seqs"] / max(s["decode_steps"], 1)
+    print(f"[sched] prefill_steps={s['prefill_steps']} decode_steps={s['decode_steps']} "
+          f"avg_decode_batch={avg:.1f} max_decode_batch={s['max_decode_batch']} preempt={s['num_preempt']}")
 
 
 if __name__ == "__main__":

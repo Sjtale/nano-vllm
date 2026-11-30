@@ -112,6 +112,13 @@ class ModelRunner:
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
+        if self.rank == 0:
+            gib = 1024 ** 3
+            print(f"[kv] tp={self.world_size} total={total / gib:.1f}GiB used={used / gib:.1f}GiB "
+                  f"peak={peak / gib:.1f}GiB current={current / gib:.1f}GiB | "
+                  f"kv_heads/rank={num_kv_heads} block={block_bytes / 1024 ** 2:.1f}MiB "
+                  f"blocks={config.num_kvcache_blocks} kv={config.num_kvcache_blocks * block_bytes / gib:.1f}GiB "
+                  f"tokens={config.num_kvcache_blocks * self.block_size}", flush=True)
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
         layer_id = 0
         for module in self.model.modules():

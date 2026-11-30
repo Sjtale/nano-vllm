@@ -15,6 +15,11 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.reset_stats()
+
+    def reset_stats(self):
+        # M0 观测用：抢占次数、prefill / decode 步数、decode batch 大小
+        self.stats = dict(num_preempt=0, prefill_steps=0, decode_steps=0, decode_seqs=0, max_decode_batch=0)
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -52,6 +57,7 @@ class Scheduler:
             scheduled_seqs.append(seq)
 
         if scheduled_seqs:
+            self.stats["prefill_steps"] += 1
             return scheduled_seqs, True
 
         # decode
@@ -69,10 +75,14 @@ class Scheduler:
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
         assert scheduled_seqs
+        self.stats["decode_steps"] += 1
+        self.stats["decode_seqs"] += len(scheduled_seqs)
+        self.stats["max_decode_batch"] = max(self.stats["max_decode_batch"], len(scheduled_seqs))
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
+        self.stats["num_preempt"] += 1
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
