@@ -11,12 +11,16 @@ def main():
     max_input_len = 1024
     max_ouput_len = 1024
 
+    # 负载要在创建引擎之前生成：引擎初始化可能会消耗全局 random（容器里的 vLLM 就会），负载就变了
+    prompt_token_ids = [[randint(0, 10000) for _ in range(randint(100, max_input_len))] for _ in range(num_seqs)]
+    sampling_params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=randint(100, max_ouput_len)) for _ in range(num_seqs)]
+    print(f"[workload] seqs={num_seqs} prompt_tokens={sum(map(len, prompt_token_ids))} "
+          f"output_tokens={sum(sp.max_tokens for sp in sampling_params)}", flush=True)
+
     path = os.path.expanduser(os.environ.get("MODEL", "~/models/Qwen3-8B"))
     tp = int(os.environ.get("TP", "1"))
     llm = LLM(path, enforce_eager=False, max_model_len=4096, tensor_parallel_size=tp)
 
-    prompt_token_ids = [[randint(0, 10000) for _ in range(randint(100, max_input_len))] for _ in range(num_seqs)]
-    sampling_params = [SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=randint(100, max_ouput_len)) for _ in range(num_seqs)]
     # uncomment the following line for vllm
     # prompt_token_ids = [dict(prompt_token_ids=p) for p in prompt_token_ids]
 
