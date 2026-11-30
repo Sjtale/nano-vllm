@@ -1,4 +1,5 @@
 from collections import deque
+from time import perf_counter
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
@@ -12,14 +13,16 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size, config.enable_prefix_caching)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.reset_stats()
 
     def reset_stats(self):
         # M0 观测用：抢占次数、prefill / decode 步数、decode batch 大小
-        self.stats = dict(num_preempt=0, prefill_steps=0, decode_steps=0, decode_seqs=0, max_decode_batch=0)
+        self.stats = dict(num_preempt=0, prefill_steps=0, decode_steps=0, decode_seqs=0, max_decode_batch=0,
+                          alloc_tokens=0, hit_tokens=0,  # 分配 block 时的 token 数、其中 prefix cache 命中的
+                          kv_util_sum=0., kv_util_n=0)   # decode 步的「有效 token / 已分配槽位」
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -48,6 +51,8 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
+                self.stats["alloc_tokens"] += seq.num_tokens
+                self.stats["hit_tokens"] += seq.num_cached_tokens
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -78,6 +83,10 @@ class Scheduler:
         self.stats["decode_steps"] += 1
         self.stats["decode_seqs"] += len(scheduled_seqs)
         self.stats["max_decode_batch"] = max(self.stats["max_decode_batch"], len(scheduled_seqs))
+        slots = len(self.block_manager.used_block_ids) * self.block_size
+        if slots:
+            self.stats["kv_util_sum"] += sum(len(s) for s in scheduled_seqs) / slots
+            self.stats["kv_util_n"] += 1
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
@@ -96,6 +105,8 @@ class Scheduler:
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
             seq.append_token(token_id)
+            if seq.first_token_time is None:
+                seq.first_token_time = perf_counter()
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
