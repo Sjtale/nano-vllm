@@ -50,6 +50,10 @@ class LLMEngine:
         seqs, is_prefill = self.scheduler.schedule()
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
+        if self.model_runner.config.record_logit_gap:
+            for seq, gap in zip(seqs, self.model_runner.last_logit_gaps):
+                if not seq.is_prefill or seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
+                    seq.logit_gaps.append(gap)    # 只记出 token 的位置（切块中间的 chunk 不出 token）
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens

@@ -30,6 +30,8 @@ class Sequence:
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
         self.first_token_time = None
+        self.token_times = []    # M1：每个输出 token 的时间，算 TPOT / ITL
+        self.logit_gaps = []     # M1：每个输出 token 的 top1 - top2 logit 差（record_logit_gap）
 
     def __len__(self):
         return self.num_tokens

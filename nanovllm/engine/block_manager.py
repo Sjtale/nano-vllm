@@ -25,9 +25,13 @@ class Block:
 
 class BlockManager:
 
-    def __init__(self, num_blocks: int, block_size: int, enable_prefix_caching: bool = True):
+    def __init__(self, num_blocks: int, block_size: int, enable_prefix_caching: bool = True,
+                 hash_decode_blocks: bool = True, free_uncached_first: bool = False):
         self.block_size = block_size
         self.enable_prefix_caching = enable_prefix_caching
+        self.hash_decode_blocks = hash_decode_blocks
+        self.free_uncached_first = free_uncached_first
+        self.stats = dict(hashed_prefill_blocks=0, hashed_decode_blocks=0, evicted_hashed_blocks=0)
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
         self.free_block_ids: deque[int] = deque(range(num_blocks))
@@ -47,6 +51,7 @@ class BlockManager:
         assert block.ref_count == 0
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
             del self.hash_to_block_id[block.hash]
+            self.stats["evicted_hashed_blocks"] += 1
         block.reset()
         self.used_block_ids.add(block_id)
         return block_id
@@ -54,7 +59,11 @@ class BlockManager:
     def _deallocate_block(self, block_id: int):
         assert self.blocks[block_id].ref_count == 0
         self.used_block_ids.remove(block_id)
-        self.free_block_ids.append(block_id)
+        if self.free_uncached_first and self.blocks[block_id].hash == -1:
+            # 没有 hash 的块永远不会被命中，先拿去复用；有 hash 的放队尾，按 LRU 淘汰
+            self.free_block_ids.appendleft(block_id)
+        else:
+            self.free_block_ids.append(block_id)
 
     def can_allocate(self, seq: Sequence) -> int:
         h = -1
@@ -109,7 +118,15 @@ class BlockManager:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
+        """登记 [num_cached_tokens, num_cached_tokens + num_scheduled_tokens) 里写满的块。
+
+        上游在 forward 之后（postprocess）调用；hash_at_schedule 时在调度时调用，这时这些块的 KV
+        还没写，但同一步的 forward 里每层都是先写 KV 再做 attention，所以同批命中它们的请求读到的是对的。
+        """
         if not self.enable_prefix_caching:
+            return
+        is_decode = not seq.is_prefill
+        if is_decode and not self.hash_decode_blocks:
             return
         start = seq.num_cached_tokens // self.block_size
         end = (seq.num_cached_tokens + seq.num_scheduled_tokens) // self.block_size
@@ -121,3 +138,10 @@ class BlockManager:
             h = self.compute_hash(token_ids, h)
             block.update(h, token_ids)
             self.hash_to_block_id[h] = block.block_id
+            self.stats["hashed_decode_blocks" if is_decode else "hashed_prefill_blocks"] += 1
+
+    def first_block_hash(self, seq: Sequence) -> int:
+        """首块的 hash；prompt 不满一块返回 -1（defer_shared_prefix 用）。"""
+        if seq.num_tokens <= self.block_size:    # can_allocate 只查前 num_blocks - 1 块
+            return -1
+        return self.compute_hash(seq.block(0))
