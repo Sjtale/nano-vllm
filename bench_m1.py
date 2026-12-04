@@ -27,6 +27,8 @@ def main():
     ap.add_argument("--mixed", type=int, default=1)
     ap.add_argument("--eager", type=int, default=0)
     ap.add_argument("--mem", type=float, default=0.9)
+    ap.add_argument("--ttft-slo", type=float, default=1.0, help="秒")
+    ap.add_argument("--tpot-slo", type=float, default=0.05, help="秒；32B TP=2 不加负载时 TPOT 就有约 65 ms，要放宽")
     ap.add_argument("--json")
     args = ap.parse_args()
 
@@ -57,7 +59,7 @@ def main():
     elapsed = time.perf_counter() - t0
 
     token_times = [[t - t0 for t in s.token_times] for s in seqs]
-    out = report(reqs, token_times, elapsed)
+    out = report(reqs, token_times, elapsed, ttft_slo=args.ttft_slo, tpot_slo=args.tpot_slo)
     s = llm.scheduler.stats
     print(f"[sched] prefill_steps={s['prefill_steps']} mixed_steps={s['mixed_steps']} decode_steps={s['decode_steps']} "
           f"preempt={s['num_preempt']} avg_decode_batch={s['decode_seqs'] / max(s['kv_util_n'], 1):.1f}", flush=True)

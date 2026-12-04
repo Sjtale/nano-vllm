@@ -25,6 +25,8 @@ def main():
     ap.add_argument("--duration", type=float, default=60.0)
     ap.add_argument("--budget", type=int, default=2048)
     ap.add_argument("--mem", type=float, default=0.9)
+    ap.add_argument("--ttft-slo", type=float, default=1.0, help="秒")
+    ap.add_argument("--tpot-slo", type=float, default=0.05, help="秒；32B TP=2 不加负载时 TPOT 就有约 65 ms，要放宽")
     ap.add_argument("--json")
     args = ap.parse_args()
 
@@ -64,7 +66,7 @@ def main():
     elapsed = time.perf_counter() - t0
 
     assert all(len(t) == r[2] for t, r in zip(token_times, reqs)), "missing tokens"
-    out = report(reqs, token_times, elapsed)
+    out = report(reqs, token_times, elapsed, ttft_slo=args.ttft_slo, tpot_slo=args.tpot_slo)
     if args.json:
         out.update(vars(args), engine="vllm")
         with open(args.json, "a") as f:
