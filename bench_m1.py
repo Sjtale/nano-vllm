@@ -30,7 +30,10 @@ def main():
     ap.add_argument("--ttft-slo", type=float, default=1.0, help="秒")
     ap.add_argument("--tpot-slo", type=float, default=0.05, help="秒；32B TP=2 不加负载时 TPOT 就有约 65 ms，要放宽")
     ap.add_argument("--json")
+    ap.add_argument("--profile-window", default="", help="M2：例如 20,40，在这段时间（秒）里开 nsys capture，每步打 NVTX")
     args = ap.parse_args()
+    win = [float(x) for x in args.profile_window.split(",")] if args.profile_window else None
+    prof_state = 0   # 0 未开始，1 录制中，2 已结束
 
     reqs = make_workload(args.workload, rate=args.rate, duration=args.duration)
     print(fingerprint(args.workload, reqs), flush=True)
@@ -55,7 +58,19 @@ def main():
         if llm.is_finished():
             time.sleep(max(0.0, reqs[i][0] - (time.perf_counter() - t0)))
             continue
-        llm.step()
+        if win and prof_state == 0 and now >= win[0]:
+            llm.model_runner.call("profiler", True)
+            prof_state = 1
+        if win and prof_state == 1 and now >= win[1]:
+            llm.model_runner.call("profiler", False)
+            prof_state = 2
+        if prof_state == 1:
+            from nsys_m1 import step as nvtx_step
+            nvtx_step(llm)
+        else:
+            llm.step()
+    if prof_state == 1:
+        llm.model_runner.call("profiler", False)
     elapsed = time.perf_counter() - t0
 
     token_times = [[t - t0 for t in s.token_times] for s in seqs]
@@ -64,7 +79,8 @@ def main():
     print(f"[sched] prefill_steps={s['prefill_steps']} mixed_steps={s['mixed_steps']} decode_steps={s['decode_steps']} "
           f"preempt={s['num_preempt']} avg_decode_batch={s['decode_seqs'] / max(s['kv_util_n'], 1):.1f}", flush=True)
     if args.json:
-        out.update(vars(args), engine="nano-vllm", preempt=s["num_preempt"], mixed_steps=s["mixed_steps"])
+        out.update(vars(args), engine="nano-vllm", preempt=s["num_preempt"], mixed_steps=s["mixed_steps"],
+                   spin=os.environ.get("NANOVLLM_SPIN", "0"), graph_step=os.environ.get("NANOVLLM_GRAPH_STEP", "16"))
         with open(args.json, "a") as f:
             f.write(json.dumps(out) + "\n")
 

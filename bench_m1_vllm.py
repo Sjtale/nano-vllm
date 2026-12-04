@@ -28,15 +28,24 @@ def main():
     ap.add_argument("--ttft-slo", type=float, default=1.0, help="秒")
     ap.add_argument("--tpot-slo", type=float, default=0.05, help="秒；32B TP=2 不加负载时 TPOT 就有约 65 ms，要放宽")
     ap.add_argument("--json")
+    ap.add_argument("--extra", default="{}", help="M2：额外的 LLM(...) 参数，JSON，例如 '{\"async_scheduling\": false}'")
+    ap.add_argument("--profile-window", default="", help="M2：例如 20,40，这段时间里开 vLLM 的 torch profiler")
+    ap.add_argument("--torch-dir", default="")
     args = ap.parse_args()
+    extra = json.loads(args.extra)
+    win = [float(x) for x in args.profile_window.split(",")] if args.profile_window else None
+    if win:
+        extra["profiler_config"] = dict(profiler="torch", torch_profiler_dir=args.torch_dir,
+                                        torch_profiler_with_stack=False, torch_profiler_activities=["CUDA"])
+    prof_state = 0
 
     reqs = make_workload(args.workload, rate=args.rate, duration=args.duration)
     print(fingerprint(args.workload, reqs), flush=True)
-    print(f"[config] engine=vllm budget={args.budget} tp={args.tp}", flush=True)
+    print(f"[config] engine=vllm budget={args.budget} tp={args.tp} extra={args.extra}", flush=True)
 
     llm = LLM(os.path.expanduser(args.model), tensor_parallel_size=args.tp, max_model_len=10240,
               gpu_memory_utilization=args.mem, max_num_seqs=512, max_num_batched_tokens=args.budget,
-              enable_prefix_caching=True)
+              enable_prefix_caching=True, **extra)
     llm.generate(["Benchmark: "], SamplingParams(), use_tqdm=False)
     engine = llm.llm_engine
 
@@ -56,6 +65,12 @@ def main():
         if not unfinished:
             time.sleep(max(0.0, reqs[i][0] - (time.perf_counter() - t0)))
             continue
+        if win and prof_state == 0 and now >= win[0]:
+            llm.start_profile()
+            prof_state = 1
+        if win and prof_state == 1 and now >= win[1]:
+            llm.stop_profile()
+            prof_state = 2
         outs = engine.step()
         now = time.perf_counter() - t0
         for o in outs:

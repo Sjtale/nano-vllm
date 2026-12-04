@@ -290,7 +290,9 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # M2：NANOVLLM_GRAPH_STEP=8 时按 8 的倍数捕获（和 vLLM 一样），验证 padding 对在线负载 TPOT 的影响
+        step = int(os.environ.get("NANOVLLM_GRAPH_STEP", "16"))
+        self.graph_bs = [b for b in (1, 2, 4, 8) if b < step] + list(range(step, max_bs + 1, step))
         self.graphs = {}
         self.graph_pool = None
 
