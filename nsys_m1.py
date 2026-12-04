@@ -41,6 +41,7 @@ def main():
     ap.add_argument("--mixed", type=int, default=1)
     ap.add_argument("--budget", type=int, default=2048)
     ap.add_argument("--steps", type=int, default=40, help="插入长 prompt 之后录多少步")
+    ap.add_argument("--tp", type=int, default=1, help="M2：TP>1 时每个 rank 都开关 capture range")
     args = ap.parse_args()
 
     reqs = make_workload("interference")
@@ -48,6 +49,7 @@ def main():
     long_prompt = next(r[1] for r in reqs if r[3] == "long")
 
     llm = LLM(os.path.expanduser(args.model), max_model_len=10240, max_num_batched_tokens=args.budget,
+              tensor_parallel_size=args.tp,
               enable_mixed_batching=bool(args.mixed))
     llm.generate(["Benchmark: "], SamplingParams(), use_tqdm=False)
     for _, p, n, _ in shorts:
@@ -58,15 +60,13 @@ def main():
     for _ in range(20):
         llm.step()
 
-    torch.cuda.synchronize()
-    torch.cuda.cudart().cudaProfilerStart()
+    llm.model_runner.call("profiler", True)
     for _ in range(5):                 # 插入前的纯 decode
         print(step(llm))
     llm.add_request(long_prompt, SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=8))
     for _ in range(args.steps):
         print(step(llm))
-    torch.cuda.synchronize()
-    torch.cuda.cudart().cudaProfilerStop()
+    llm.model_runner.call("profiler", False)
 
 
 if __name__ == "__main__":

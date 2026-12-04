@@ -42,8 +42,10 @@ class ModelRunner:
         torch.set_default_dtype(default_dtype)
 
         if self.world_size > 1:
+            self._last_seq = 0
             if rank == 0:
-                self.shm = SharedMemory(name="nanovllm", create=True, size=2**20)
+                self.shm = SharedMemory(name="nanovllm", create=True, size=self.SHM_SIZE)
+                self.shm.buf[self.ACK_OFF:self.SHM_SIZE] = bytes(self.SHM_SIZE - self.ACK_OFF)
                 dist.barrier()
             else:
                 dist.barrier()
@@ -68,20 +70,52 @@ class ModelRunner:
             if method_name == "exit":
                 break
 
+    # M2：spin 模式（NANOVLLM_SPIN=1）。上游用 multiprocessing.Event 通知 rank 1+：Event.wait() 是阻塞的，
+    # 进程要被内核唤醒、重新调度，实测 rank 1 每步比 rank 0 晚约 1 ms 才把 CUDA Graph 发上 GPU，rank 0
+    # 在第一个 AllReduce 里空等。spin 模式学 vLLM 的 shm MessageQueue：共享内存末尾放一个递增的序号，
+    # rank 1+ 忙等它变化（占一个 CPU 核），每个 rank 读完后写回自己的 ack，rank 0 写下一条前等所有 ack。
+    SPIN = os.environ.get("NANOVLLM_SPIN", "0") == "1"
+    SHM_SIZE = 2**20
+    SEQ_OFF = SHM_SIZE - 8          # rank 0 写的序号
+    ACK_OFF = SHM_SIZE - 8 * 16     # rank i 的 ack 在 ACK_OFF + 8 * i
+
+    def _get_u64(self, off):
+        return int.from_bytes(self.shm.buf[off:off + 8], "little")
+
+    def _set_u64(self, off, v):
+        self.shm.buf[off:off + 8] = v.to_bytes(8, "little")
+
     def read_shm(self):
         assert self.world_size > 1 and self.rank > 0
-        self.event.wait()
+        if self.SPIN:
+            seq = self._last_seq + 1
+            while self._get_u64(self.SEQ_OFF) != seq:
+                pass
+            self._last_seq = seq
+        else:
+            self.event.wait()
         n = int.from_bytes(self.shm.buf[0:4], "little")
         method_name, *args = pickle.loads(self.shm.buf[4:n+4])
-        self.event.clear()
+        if self.SPIN:
+            self._set_u64(self.ACK_OFF + 8 * self.rank, seq)
+        else:
+            self.event.clear()
         return method_name, args
 
     def write_shm(self, method_name, *args):
         assert self.world_size > 1 and self.rank == 0
         data = pickle.dumps([method_name, *args])
         n = len(data)
+        assert n + 4 <= self.ACK_OFF, f"消息 {n} 字节超过共享内存"
+        if self.SPIN:   # 上一条消息所有 rank 都读完了才能覆盖
+            while any(self._get_u64(self.ACK_OFF + 8 * i) != self._last_seq for i in range(1, self.world_size)):
+                pass
         self.shm.buf[0:4] = n.to_bytes(4, "little")
         self.shm.buf[4:n+4] = data
+        if self.SPIN:   # 先写数据再写序号：x86 的 store 不会乱序，对端看到新序号时数据已经在了
+            self._last_seq += 1
+            self._set_u64(self.SEQ_OFF, self._last_seq)
+            return
         for event in self.event:
             event.set()
 
@@ -90,6 +124,14 @@ class ModelRunner:
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
         return method(*args)
+
+    def profiler(self, start: bool):
+        # M2：nsys 的 capture range 由每个 rank 自己开关，TP 时 rank 1+ 的 kernel 也能录到
+        torch.cuda.synchronize()
+        if start:
+            torch.cuda.cudart().cudaProfilerStart()
+        else:
+            torch.cuda.cudart().cudaProfilerStop()
 
     def warmup_model(self):
         torch.cuda.empty_cache()
