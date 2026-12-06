@@ -31,7 +31,7 @@ def _paged_split(Q, KC, VC, BlockTables, ContextLens, Opart, Lse,
                  stride_bt,
                  stride_ob, stride_oh, stride_os,
                  stride_lb, stride_lh,
-                 HK, GROUP, S, sm_scale,
+                 HK, GROUP, S, sm_scale, k_scale, v_scale,
                  BLOCK_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_H: tl.constexpr):
     off_bk = tl.program_id(0)
     split = tl.program_id(1)
@@ -56,7 +56,7 @@ def _paged_split(Q, KC, VC, BlockTables, ContextLens, Opart, Lse,
 
     q = tl.load(Q + b * stride_qb + heads[:, None] * stride_qh + offs_d[None, :], mask=hmask[:, None], other=0.0)
     LOG2E: tl.constexpr = 1.4426950408889634
-    qk_scale = sm_scale * LOG2E
+    qk_scale = sm_scale * LOG2E * k_scale                 # M5：FP8 KV 的 K scale 乘进 qk_scale，循环里不用反量化成真实值
     m_i = tl.full([BLOCK_H], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_H], dtype=tl.float32)
     acc = tl.zeros([BLOCK_H, HEAD_DIM], dtype=tl.float32)
@@ -66,9 +66,9 @@ def _paged_split(Q, KC, VC, BlockTables, ContextLens, Opart, Lse,
         rows = start % BLOCK_SIZE + offs_n
         mask = start + offs_n < hi
         k = tl.load(KC + phys * stride_kblk + kvh * stride_kh + rows[None, :] * stride_kt + offs_d[:, None],
-                    mask=mask[None, :], other=0.0)        # [D, BLOCK_N]
+                    mask=mask[None, :], other=0.0).to(q.dtype)   # [D, BLOCK_N]；fp8 → bf16 是精确的
         v = tl.load(VC + phys * stride_vblk + kvh * stride_vh + rows[:, None] * stride_vt + offs_d[None, :],
-                    mask=mask[:, None], other=0.0)        # [BLOCK_N, D]
+                    mask=mask[:, None], other=0.0).to(q.dtype)   # [BLOCK_N, D]
         s = tl.dot(q, k) * qk_scale
         s = tl.where(mask[None, :], s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -77,7 +77,7 @@ def _paged_split(Q, KC, VC, BlockTables, ContextLens, Opart, Lse,
         l_i = l_i * alpha + tl.sum(p, 1)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
-    tl.store(o_ptrs, acc / l_i[:, None], mask=hmask[:, None])
+    tl.store(o_ptrs, acc * (v_scale / l_i[:, None]), mask=hmask[:, None])
     tl.store(lse_ptrs, m_i + tl.log2(l_i), mask=hmask)
 
 
@@ -110,9 +110,10 @@ def num_splits_for(bs: int, num_kv_heads: int, max_splits: int = 16) -> int:
 
 
 def paged_decode(q, k_cache, v_cache, block_tables, context_lens, sm_scale=None, num_splits=None,
-                 BLOCK_N=64, BLOCK_H=16, num_warps=4, num_stages=2):
+                 BLOCK_N=64, BLOCK_H=16, num_warps=4, num_stages=2, k_scale=1.0, v_scale=1.0):
     """q：[B, H, D]；k_cache / v_cache：[num_blocks, block_size, H_kv, D]；block_tables：[B, max_blocks] int32；
-    context_lens：[B] int32（包含这一步刚写进去的 token）。返回 [B, H, D]，dtype 同 q。"""
+    context_lens：[B] int32（包含这一步刚写进去的 token）。返回 [B, H, D]，dtype 同 q。
+    M5：cache 可以是 float8_e4m3fn，真实值 = 存储值 × k_scale / v_scale；读进来先转成 q 的 dtype（bf16 能精确表示所有 e4m3 值）"""
     B, H, D = q.shape
     _, block_size, Hk, _ = k_cache.shape
     G = H // Hk
@@ -129,7 +130,7 @@ def paged_decode(q, k_cache, v_cache, block_tables, context_lens, sm_scale=None,
                               block_tables.stride(0),
                               opart.stride(0), opart.stride(1), opart.stride(2),
                               lse.stride(0), lse.stride(1),
-                              Hk, G, S, sm_scale,
+                              Hk, G, S, sm_scale, k_scale, v_scale,
                               BLOCK_SIZE=block_size, HEAD_DIM=D, BLOCK_N=BLOCK_N, BLOCK_H=BLOCK_H,
                               num_warps=num_warps, num_stages=num_stages)
     _paged_combine[(B * H,)](opart, lse, out,

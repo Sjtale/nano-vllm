@@ -35,6 +35,8 @@ class ModelRunner:
         load_model(self.model, config.model)
         self.sampler = Sampler()
         self.warmup_model()
+        if config.kv_cache_dtype == "fp8":
+            self.calibrate_kv_scales()
         self.allocate_kv_cache()
         if config.pd_role:
             from nanovllm.engine.kv_transfer import KVTransfer
@@ -197,17 +199,19 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        kv_dtype = torch.float8_e4m3fn if config.kv_cache_dtype == "fp8" else hf_config.dtype
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * kv_dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
         if self.rank == 0:
             gib = 1024 ** 3
             print(f"[kv] tp={self.world_size} total={total / gib:.1f}GiB used={used / gib:.1f}GiB "
                   f"peak={peak / gib:.1f}GiB current={current / gib:.1f}GiB | "
-                  f"kv_heads/rank={num_kv_heads} block={block_bytes / 1024 ** 2:.1f}MiB "
+                  f"kv_heads/rank={num_kv_heads} dtype={kv_dtype} block={block_bytes / 1024 ** 2:.1f}MiB "
                   f"blocks={config.num_kvcache_blocks} kv={config.num_kvcache_blocks * block_bytes / gib:.1f}GiB "
                   f"tokens={config.num_kvcache_blocks * self.block_size}", flush=True)
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim,
+                                    dtype=kv_dtype)
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -215,6 +219,36 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 module.layer_id = layer_id
                 layer_id += 1
+
+    def calibrate_kv_scales(self):
+        """M5：定每层 K、V 的 per-tensor scale。在分配 KV cache 之前跑，这时 k_cache 是空的，不会写 cache。
+        calib：用一段固定文本（中英文 + 代码，约 1–2K token）跑一次 prefill，记下每层 K、V 的 amax，
+        scale = amax / C（C 取 K 200、V 100，凭记忆是 vLLM calculate_kv_scales 的常数，给没见过的输入留 2–4 倍余量）。
+        TP 时每个 rank 只看到自己的 KV head，各自定 scale（D 端读的也是同一 rank 写的，不需要一致）。"""
+        from nanovllm.layers.attention import Attention
+        from nanovllm.engine.calib_text import CALIB_TEXT
+        attns = [m for m in self.model.modules() if isinstance(m, Attention)]
+        if self.config.kv_scale != "calib":
+            for a in attns:
+                a.k_scale = a.v_scale = float(self.config.kv_scale)
+            return
+        from transformers import AutoTokenizer
+        ids = AutoTokenizer.from_pretrained(self.config.model).encode(CALIB_TEXT)[:self.config.max_num_batched_tokens]
+        for a in attns:
+            a.calib, a.k_amax, a.v_amax = True, 0.0, 0.0
+        seq = Sequence(ids)
+        seq.num_scheduled_tokens = len(ids)
+        self.run([seq], True)
+        ks, vs = [], []
+        for a in attns:
+            a.calib = False
+            a.k_scale, a.v_scale = max(a.k_amax / 200, 1e-4), max(a.v_amax / 100, 1e-4)
+            ks.append(a.k_amax)
+            vs.append(a.v_amax)
+        self.kv_amax = (ks, vs)
+        if self.rank == 0:
+            print(f"[kv fp8] calib {len(ids)} tok | K amax min/median/max = {min(ks):.1f}/{sorted(ks)[len(ks)//2]:.1f}/{max(ks):.1f} "
+                  f"| V amax = {min(vs):.2f}/{sorted(vs)[len(vs)//2]:.2f}/{max(vs):.2f}", flush=True)
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -319,6 +353,7 @@ class ModelRunner:
         if self.rank == 0 and self.config.record_logit_gap:
             top2 = logits.float().topk(2, dim=-1).values
             self.last_logit_gaps = (top2[:, 0] - top2[:, 1]).tolist()
+            self.last_logits = logits
         reset_context()
         return token_ids
 

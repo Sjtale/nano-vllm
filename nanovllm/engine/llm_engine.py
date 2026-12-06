@@ -1,4 +1,5 @@
 import atexit
+import torch
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
@@ -55,9 +56,23 @@ class LLMEngine:
             for seq, gap in zip(seqs, self.model_runner.last_logit_gaps):
                 if not seq.is_prefill or seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                     seq.logit_gaps.append(gap)    # 只记出 token 的位置（切块中间的 chunk 不出 token）
+            self._teacher_force(seqs, token_ids)
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, num_tokens
+
+    def _teacher_force(self, seqs, token_ids):
+        """M5：seq.forced 不为空时，把这一步采样出的 token 换成给定的，并记下给定 token 的 log 概率和 top1 是否命中"""
+        logits = None
+        for i, seq in enumerate(seqs):
+            if seq.forced is None or (seq.is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_tokens):
+                continue
+            if logits is None:
+                logits = self.model_runner.last_logits.float()
+            t = seq.forced[seq.num_completion_tokens]
+            lp = torch.log_softmax(logits[i], -1)
+            seq.forced_lp.append((lp[t].item(), int(lp.argmax().item() == t)))
+            token_ids[i] = t
 
     def is_finished(self):
         return self.scheduler.is_finished()

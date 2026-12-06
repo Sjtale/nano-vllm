@@ -31,6 +31,8 @@ class Sequence:
         self.ignore_eos = sampling_params.ignore_eos
         self.first_token_time = None
         self.token_times = []    # M1：每个输出 token 的时间，算 TPOT / ITL
+        self.forced = None       # M5：teacher forcing，给定输出 token（精度评估：同样的历史下比 NLL / top1）
+        self.forced_lp = []      # 每个位置 (给定 token 的 log 概率, 模型 top1 是否等于它)
         self.logit_gaps = []     # M1：每个输出 token 的 top1 - top2 logit 差（record_logit_gap）
 
     def __len__(self):
