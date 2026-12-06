@@ -25,10 +25,15 @@ class Config:
     hash_decode_blocks: bool = True     # decode 写满的块也登记 hash（上游 postprocess 已经会登记，关掉用来对照）
     free_uncached_first: bool = False   # 空闲队列：无 hash 的块放队头先复用，有 hash 的放队尾（vLLM free_blocks）
     record_logit_gap: bool = False      # 正确性测试：记录每个输出 token 的 top1 - top2 logit 差
+    # M3：PD 分离。"prefill" / "decode" 时 ModelRunner 额外和对端引擎的同号 rank 建一个 KV 传输用的 NCCL 通信器
+    pd_role: str = ""
+    kv_layerwise: bool = False          # 逐层传输：P 每算完一层就把这一层的 KV 发出去，和后面层的计算重叠
+    kv_port: int = 29700                # 第 i 个 rank 的 KV 通信器用 kv_port + i 上的 TCPStore（P 端当 master）
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
+        assert self.pd_role in ("", "prefill", "decode")
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

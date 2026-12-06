@@ -55,12 +55,16 @@ class Attention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
+        self.layer_id = -1
+        self.kv_hook = None    # M3 逐层传输：这一层的 KV 写进 cache 之后通知 KVTransfer 发出去
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+            if self.kv_hook is not None and context.is_prefill:
+                self.kv_hook(self.layer_id)
         if context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache

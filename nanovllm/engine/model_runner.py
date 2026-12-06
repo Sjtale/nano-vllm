@@ -36,20 +36,31 @@ class ModelRunner:
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
+        if config.pd_role:
+            from nanovllm.engine.kv_transfer import KVTransfer
+            max_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+            self.kv_xfer = KVTransfer(self.kv_cache, config.pd_role, rank, config.kv_port, max_blocks)
+            if config.kv_layerwise and config.pd_role == "prefill":
+                for module in self.model.modules():
+                    if hasattr(module, "kv_hook"):
+                        module.kv_hook = self.kv_xfer.layer_ready
         if not self.enforce_eager:
             self.capture_cudagraph()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
+        self.warm_pinned_memory()
 
         if self.world_size > 1:
             self._last_seq = 0
+            # M3：一台机器上起多个 TP>1 的引擎（2P2D）时共享内存不能重名
+            shm_name = os.environ.get("NANOVLLM_SHM", "nanovllm")
             if rank == 0:
-                self.shm = SharedMemory(name="nanovllm", create=True, size=self.SHM_SIZE)
+                self.shm = SharedMemory(name=shm_name, create=True, size=self.SHM_SIZE)
                 self.shm.buf[self.ACK_OFF:self.SHM_SIZE] = bytes(self.SHM_SIZE - self.ACK_OFF)
                 dist.barrier()
             else:
                 dist.barrier()
-                self.shm = SharedMemory(name="nanovllm")
+                self.shm = SharedMemory(name=shm_name)
                 self.loop()
 
     def exit(self):
@@ -125,6 +136,26 @@ class ModelRunner:
         method = getattr(self, method_name, None)
         return method(*args)
 
+    # M3：KV 传输。kv_send / kv_recv / kv_finish 经 call() 广播，每个 TP rank 传自己那份 KV 头；
+    # kv_poll 只在 rank 0 上直接调用（不广播），用 rank 0 的完成情况代表整个请求
+    def kv_send(self, rid, block_ids):
+        self.kv_xfer.send(rid, block_ids)
+
+    def kv_recv(self, rid, block_ids):
+        self.kv_xfer.recv(rid, block_ids)
+
+    def kv_poll(self):
+        return self.kv_xfer.poll()
+
+    def kv_begin_step(self, step_id, block_ids):
+        self.kv_xfer.begin_step(step_id, block_ids)
+
+    def kv_fence(self):
+        torch.cuda.current_stream().wait_stream(self.kv_xfer.stream)
+
+    def kv_finish(self, rids):
+        return [self.kv_xfer.finish(rid) for rid in rids]
+
     def profiler(self, start: bool):
         # M2：nsys 的 capture range 由每个 rank 自己开关，TP 时 rank 1+ 的 kernel 也能录到
         torch.cuda.synchronize()
@@ -132,6 +163,18 @@ class ModelRunner:
             torch.cuda.cudart().cudaProfilerStart()
         else:
             torch.cuda.cudart().cudaProfilerStop()
+
+    def warm_pinned_memory(self):
+        # M3：prepare_* 每步都用 pin_memory=True 建小张量。缓存的 host 分配器里没有这个尺寸档位的空闲块时会调
+        # cudaHostAlloc，它可能要等整个设备空闲：D 的 transfer stream 上排着在等 P 的 recv，于是第一次出现某个
+        # batch 大小的 decode 步要等到 P 做完手上的 prefill（实测 400–740 ms）。启动时把各档位先分配、释放一遍。
+        # vLLM 的做法是常驻的 pinned buffer（InputBatch），每步只拷切片
+        blocks = []
+        size = 256
+        while size <= 2**22:
+            blocks += [torch.empty(size, dtype=torch.uint8, pin_memory=True) for _ in range(8)]
+            size *= 2
+        del blocks
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -170,6 +213,7 @@ class ModelRunner:
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                module.layer_id = layer_id
                 layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
@@ -307,6 +351,15 @@ class ModelRunner:
             self.graphs[bs] = graph
             torch.cuda.synchronize()
             reset_context()
+
+        # M3：lm_head 在 graph 外面，每个 batch 档位先算一次。新的 M 会用到新的 cuBLAS kernel，CUDA 12 默认
+        # 懒加载 kernel（CUDA_MODULE_LOADING=LAZY），加载时要等设备上正在跑的 kernel：PD 的 D 上有一个 NCCL recv
+        # 在忙等 P 的 send，于是第一次出现 batch 24 的 decode 步里 compute_logits 花了 722 ms（≈ P 一个 8K
+        # prefill 步）。CUDA 文档里也写了懒加载和互相等待的 kernel（NCCL）放在一起可能卡住
+        # 用的是真实 batch 而不是补齐后的档位，所以 1..max_bs 每个都算一次（8B 上约 1 s）
+        for bs in range(1, max_bs + 1):
+            self.model.compute_logits(outputs[:bs])
+        torch.cuda.synchronize()
 
         self.graph_vars = dict(
             input_ids=input_ids,

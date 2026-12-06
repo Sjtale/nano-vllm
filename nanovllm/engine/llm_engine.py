@@ -48,6 +48,7 @@ class LLMEngine:
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
+        self.last_seqs = seqs    # M3：PD 的 worker 要知道这一步排了哪些请求
         num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
         token_ids = self.model_runner.call("run", seqs, is_prefill)
         if self.model_runner.config.record_logit_gap:
