@@ -29,11 +29,15 @@ class Config:
     pd_role: str = ""
     kv_layerwise: bool = False          # 逐层传输：P 每算完一层就把这一层的 KV 发出去，和后面层的计算重叠
     kv_port: int = 29700                # 第 i 个 rank 的 KV 通信器用 kv_port + i 上的 TCPStore（P 端当 master）
+    # M4：换成自己的 Triton kernel，取值见 nanovllm/kernels/__init__.py；None = 不动环境变量
+    kernels: str | None = None
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.pd_role in ("", "prefill", "decode")
+        if self.kernels is not None:
+            os.environ["NANOVLLM_KERNELS"] = self.kernels
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

@@ -5,6 +5,9 @@ import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from nanovllm.utils.context import get_context
+from nanovllm.kernels import kernel_enabled
+from nanovllm.kernels.prefill_attention import prefill_attention
+from nanovllm.kernels.paged_decode import paged_decode
 
 
 @triton.jit
@@ -57,6 +60,8 @@ class Attention(nn.Module):
         self.k_cache = self.v_cache = torch.tensor([])
         self.layer_id = -1
         self.kv_hook = None    # M3 逐层传输：这一层的 KV 写进 cache 之后通知 KVTransfer 发出去
+        self.triton_prefill = kernel_enabled("prefill")
+        self.triton_decode = kernel_enabled("decode")
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
@@ -65,7 +70,12 @@ class Attention(nn.Module):
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
             if self.kv_hook is not None and context.is_prefill:
                 self.kv_hook(self.layer_id)
-        if context.is_prefill:
+        if context.is_prefill and self.triton_prefill and context.block_tables is None:
+            # M4：没有 prefix 命中 / 切块时 q、k 是同一段 token，走自己的 varlen kernel；否则仍用 flash-attn
+            o = prefill_attention(q, k, v, context.cu_seqlens_q, context.max_seqlen_q, self.scale)
+        elif not context.is_prefill and self.triton_decode:
+            o = paged_decode(q, k_cache, v_cache, context.block_tables, context.context_lens, self.scale)
+        elif context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
